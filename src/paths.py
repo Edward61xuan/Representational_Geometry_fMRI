@@ -6,11 +6,12 @@ user = getpass.getuser()
 ROOTDIR = os.path.abspath(join(os.path.dirname( __file__ ), '..'))
 
 # Default paths
-RESULTROOT 	= join(ROOTDIR, 'results')
-WEIGHTROOT 	= join(ROOTDIR, 'regr-weights' ) # Directory for storing regression weights
-DATAROOT	= join(ROOTDIR, 'data')
-ACTVROOT    = join(ROOTDIR, 'model-actv') # Directory for storing model activations
-LOGROOT     = join(ROOTDIR, 'logs') # Directory for storing logs
+RESULTROOT 	 = join(ROOTDIR, 'results/test')
+WEIGHTROOT 	 = join(ROOTDIR, 'regr-weights/test' ) # Directory for storing regression weights
+DATAROOT	 = join(ROOTDIR, 'data')
+ACTVROOT     = join(ROOTDIR, 'model-actv/test') # Directory for storing model activations
+LOGROOT      = join(ROOTDIR, 'logs/test') # Directory for storing logs
+ANALYSISROOT = join(ROOTDIR, 'analysis/test')
 
 # Generate each of these directories if they don't already exist
 if not os.path.exists(RESULTROOT):

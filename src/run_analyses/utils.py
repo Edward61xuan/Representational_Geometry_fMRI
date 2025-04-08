@@ -30,6 +30,8 @@ now = datetime.now()
 date_tag = now.strftime("%Y%m%d")
 
 sys.path.append("../resources/")
+sys.path.append("/home/gpt/lyx/drive_suppress_brains")
+sys.path.append("/home/gpt/lyx/drive_suppress_brains/src")
 from src.resources import *
 
 
@@ -614,7 +616,17 @@ def format_source_layer(source_model: str,
 			except:
 				raise ValueError(
 					f'Could not convert source layer {source_layer} (type {type(source_layer)}) to int')
-
+    
+	elif source_model.startswith('retnet'):
+		if not type(source_layer) == int:
+			try:
+				source_layer = int(source_layer)
+				print(
+					f'Converted source layer {source_layer} (type {type(source_layer)}) to int {source_layer} (type {type(source_layer)})')
+			except:
+				raise ValueError(
+					f'Could not convert source layer {source_layer} (type {type(source_layer)}) to int')
+    
 	else:
 		if not type(source_layer) == str:
 			try:
@@ -691,3 +703,6 @@ def NSD_noiseceiling(data: np.ndarray,
 	noiseceiling = np.sqrt(noiseceiling_temp)
 
 	return noiseceiling, ncsnr, sd_signal, sd_noise
+
+def get_timeconstant(model):
+	raise NotImplementedError

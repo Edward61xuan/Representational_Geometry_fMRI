@@ -5,25 +5,79 @@ torch.set_default_dtype(torch.double)
 
 class ANNEncoder:
 	def __init__(self, source_model: str = 'gpt2',
-				 sent_embed: str = 'last-tok',
-				 # these are used to define the cache, thus make them a part of the constructor
-				 actv_cache_setting: typing.Union[str, None] = 'auto',  # if auto, use cache. If None, don't use cache
-				 actv_cache_path: typing.Union[str, None] = None) -> None:
+					sent_embed: str = 'last-tok',
+					# these are used to define the cache, thus make them a part of the constructor
+					actv_cache_setting: typing.Union[str, None] = 'auto',  # if auto, use cache. If None, don't use cache
+					actv_cache_path: typing.Union[str, None] = None) -> None:
 
 		self._source_model = source_model
 
 		if source_model.startswith('gpt') or source_model.startswith('bert'):
+			from transformers import AutoModelForCausalLM, AutoConfig, AutoTokenizer
 			# Pretrained model
-			from transformers import AutoModel, AutoConfig, AutoTokenizer
-			self.config = AutoConfig.from_pretrained(self._source_model)
-			self.tokenizer = AutoTokenizer.from_pretrained(self._source_model)
-			self.model = AutoModel.from_pretrained(self._source_model, config=self.config)
+			if source_model in ['gpt2','gpt2-medium','gpt2-large','gpt2-xl']:
+				
+				self.config = AutoConfig.from_pretrained(self._source_model)
+				self.tokenizer = AutoTokenizer.from_pretrained(self._source_model)
+				self.model = AutoModelForCausalLM.from_pretrained(self._source_model, config=self.config)
+			elif source_model == 'gpt2-raw':
+
+				model_dir = '/home/gpt/retbrain/results/bookcorpus/lyx_test/gpt2-origin'#/checkpoint-60000'
+				
+				self.config = AutoConfig.from_pretrained(model_dir)	
+				self.tokenizer = AutoTokenizer.from_pretrained(model_dir)
+				# self.model = AutoModelForCausalLM.from_pretrained(model_dir)
+				# 加载保存的权重
+				state_dict = torch.load(f"{model_dir}/pytorch_model.bin")
+				print(state_dict.keys())
+				# 去除前缀
+				new_state_dict = {k.replace("model.", ""): v for k, v in state_dict.items()}
+				# 加载到标准模型
+				self.model = AutoModelForCausalLM.from_pretrained("gpt2", state_dict=new_state_dict)
+				# state_dict = torch.load(join(model_dir, 'pytorch_model.bin'), map_location='cpu')
+				# self.model.load_state_dict(state_dict, strict=True)
+			elif source_model in ['gpt2_1M','gpt2_10M','gpt2_100M','gpt2_1B']:
+				model_dir = '/home/gpt/lyx/neural-nlp/ann_brain_alignment/6bd85/osfstorage/model_weights'+f'/{source_model}'
+				# self.config = AutoConfig.from_pretrained(model_dir) 
+				self.tokenizer = AutoTokenizer.from_pretrained('gpt2')
+				self.model = AutoModelForCausalLM.from_pretrained(model_dir)
+   
+		if source_model.startswith('retnet'):
+			from RetNetModel import RetNet
+			if source_model in ['retnet-v3','retnet-v4','retnet-original']:
+				ret_model = RetNet(source_model)
+				self.config = ret_model.get_config()
+				self.tokenizer = ret_model.get_tokenizer()
+				self.model = ret_model.get_model()
+			elif source_model == 'retnet-410m': ### Requires transformers==4.38.2
+				from transformers import AutoModelForCausalLM, AutoTokenizer
+				self.model = AutoModelForCausalLM.from_pretrained("NucleusAI/RetNet-410m-XATL", torch_dtype="auto", trust_remote_code=True)
+				self.tokenizer = AutoTokenizer.from_pretrained("NucleusAI/RetNet-410m-XATL", trust_remote_code=True)
+				self.config = self.model.config
+				
+			elif source_model == 'retnet-gpt2':
+				from RetNetModel import GPT2Model
+				checkpoint_path = "/home/gpt/retbrain/results/bookcorpus/lyx_run/Retnet-origin/checkpoint-60000/pytorch_model.bin"
+				# 方法一：直接加载（需要参数名称完全匹配）
+				ret_model = GPT2Model.from_pretrained(checkpoint_path) ### FIX ME (BIASED/UNBIASED)
+				self.config = ret_model.get_config()
+				self.tokenizer = ret_model.get_tokenizer()
+				self.model = ret_model.get_model()
+			
+			else : raise ValueError("Invalid model name")
+			print ( f"Using Model:{source_model}!")
+			
+
 		self.sent_embed = sent_embed
 
 		# Cache
 		self.user = getpass.getuser()
 		self.actv_cache_setting = actv_cache_setting
 		self.actv_cache_path = actv_cache_path
+
+		#Metric
+		self.loss = None
+		self.perplexity = 0
 
 	def _aggregate_layers(self, hidden_states: dict,
 						  sent_embed: str = 'last-tok') -> None:
@@ -276,39 +330,56 @@ class ANNEncoder:
 
 		stim_fname = f'{self.stimsetid}_stim.pkl'
 		actv_fname = f'{self.stimsetid}_actv.pkl'
-
+		
+		raw_actv_fname = f'{self.stimsetid}_raw_actv.pkl'
+		atten_score_fname = f'{self.stimsetid}_atten_scores.pkl'
+		
 		### Check if we have already computed activations for this corpus (stimsetid) ###
+		
 		if self.actv_cache_setting == 'auto':
 			self._create_actv_cache_path()
 			stim_fname = f'{self.actv_cache_path}/{stim_fname}'
 			actv_fname = f'{self.actv_cache_path}/{actv_fname}'
-			if os.path.exists(f'{actv_fname}'):
+			raw_actv_fname = f'{self.actv_cache_path}/{raw_actv_fname}'
+			atten_score_fname = f'{self.actv_cache_path}/{atten_score_fname}'
+			if os.path.exists(f'{actv_fname}') and os.path.exists(f'{raw_actv_fname}') and os.path.exists(f'{atten_score_fname}'):
 				print(f'Loading cached ANN encoder activations for {self.stimsetid} from {self.actv_cache_path}\n')
-				stim = pd.read_pickle(stim_fname)
+				import pickle
+				stim = pd.read_pickle(stim_fname) ###从pkl中读数据
 				actv = pd.read_pickle(actv_fname)
+				with open(raw_actv_fname, 'rb') as f:
+					layerwise_actv_across_groups = pickle.load(f)
+				with open(atten_score_fname, 'rb') as f:
+					atten_scores = pickle.load(f)
 				assert (self.stimset.index == stim.index).all()
 				assert (actv.index == stim.index).all()
 				self.encoded_ann = actv
+				self.raw_actv = layerwise_actv_across_groups
+				self.atten_scores = atten_scores 
+				# list of length (num_stims), with element of tuple(num_layers),the element in tuple is [batch,num_heads,num_token,num_token]
 				return self.encoded_ann
-
+		
 		self.model.eval()
 		stimuli = self.stimset[self.stim_col].values
-
+		total_loss = 0.0
+		total_tokens = 0
 		# Initialize the context group coordinate (obtain embeddings with context)
 		context_groups = self.get_context_groups(stimset=stimset, context_dim=context_dim)
-
+		
 		###############################################################################
 		# ALL SAMPLES LOOP
 		###############################################################################
 		states_sentences_across_groups = []
+		layerwise_actv_across_groups = []
+		atten_scores_across_groups = []
 		stim_index_counter = 0
 		_, unique_ixs = np.unique(context_groups, return_index=True)
-		for group in tqdm(context_groups[np.sort(unique_ixs)]):  # Make sure context group order is preserved
+		for group in tqdm(context_groups[np.sort(unique_ixs)],desc='Getting Activations for sentences:'):  # Make sure context group order is preserved
 			mask_context = context_groups == group
 			stim_in_context = stimuli[mask_context]  # Mask based on the context group
-
+			
 			states_sentences_across_stim = []  # Store states for each sample in this context group
-
+			
 			###############################################################################
 			# CONTEXT LOOP
 			###############################################################################
@@ -335,12 +406,29 @@ class ANNEncoder:
 															   add_special_tokens=True)
 
 				# Get the hidden states
-				result_model = self.model(tokenized_directional_context.input_ids,
+				if self._source_model in ['retnet-v3','retnet-v4','retnet-original']:
+					result_model = self.model(tokenized_directional_context.input_ids,
+										  labels=None,
 										  output_hidden_states=True,
 										  return_dict=True)
-				hidden_states = result_model[
-					'hidden_states']  # dict with key=layer, value=3D tensor of dims: [batch, tokens, emb size]
+					# hidden_states = result_model['activation']
+					hidden_states = tuple(tensor for layer, tensor in enumerate(result_model['activation']))
+				else :
+					result_model = self.model(tokenized_directional_context.input_ids,
+							   				labels = tokenized_directional_context.input_ids,
+											output_hidden_states=True,
+											output_attentions = True,
+											return_dict=True)
+					all_attentions = result_model.attentions # Tuple of shape (num_layers, batch, num_heads, seq_len, seq_len)
+					hidden_states = result_model[
+					'hidden_states'] 
+					logits = result_model['logits']
+					loss = result_model['loss']
+					
+					total_loss += loss.item() * tokenized_directional_context.input_ids.size(1)
+					total_tokens += tokenized_directional_context.input_ids.size(1)
 
+				 # hidden_states : (tuple)dict with key=layer, value=3D tensor of dims: [batch, tokens, emb size]
 				layerwise_activations = defaultdict(list)
 
 				# Find which indices match the current stimulus in the given context group
@@ -425,13 +513,17 @@ class ANNEncoder:
 			###############################################################################
 			# END CONTEXT LOOP
 			###############################################################################
-
+			layerwise_actv_across_groups.append(layerwise_activations)
 			states_sentences_across_groups.append(pd.concat(states_sentences_across_stim, axis=0))
+			atten_scores_across_groups.append(all_attentions) 
 
 		###############################################################################
 		# END ALL SAMPLES LOOP
 		###############################################################################
-
+		avg_loss = total_loss / total_tokens
+		self.avg_loss = avg_loss
+		self.perplexity = torch.exp(torch.tensor(avg_loss))
+		
 		actv = pd.concat(states_sentences_across_groups, axis=0)
 
 		print(f'Number of stimuli in activations: {actv.shape[0]}\n'
@@ -440,12 +532,22 @@ class ANNEncoder:
 		assert (stimset.index == actv.index).all()
 
 		if cache_new_actv:
+			import pickle
 			stimset.to_pickle(stim_fname, protocol=4)
 			actv.to_pickle(actv_fname, protocol=4)
+			with open(raw_actv_fname, 'wb') as f:
+				pickle.dump(layerwise_actv_across_groups, f)
+			with open(atten_score_fname, 'wb') as f:
+				pickle.dump(atten_scores_across_groups, f)
+
 			print(f'\nCaching newly computed activations!\nCached activations to {actv_fname}')
 
 		self.encoded_ann = actv
 		self.encoded_stimset = stimset
+		self.raw_actv = layerwise_actv_across_groups
+		self.atten_scores = atten_scores_across_groups
+		 
+			# raw_actv : list [num_stimuli,num_layers] is a tensor of [num_tokens,embed_dim]
 
 		return self.encoded_ann
 
@@ -828,7 +930,8 @@ class Mapping:
 				 plot: typing.Union[str, bool] = 'lang_LH_netw',
 				 store_pred_per_fold: bool = False,
 				 permute_X: typing.Union[str, None] = None):
-		"""Run K-fold CV.
+		"""
+  		Run K-fold CV.
 
 		Args
 			random_state (int): The seed for the random number seed in KFold.
@@ -838,15 +941,7 @@ class Mapping:
 			permute_X (str, None): Whether to permute the features of X. See self.permute_X() for more info.
 
 		Returns
-			df_scores (pd.DataFrame): The summary df. Contains CV_score_{mean,median,std/sem} for the score obtained across folds.
-				Rows are neuroids, columns are the scores and metadata.
-			df_scores_across_folds (pd.DataFrame): The df containing the scores obtained per fold.
-				Rows are fold x neuroid (multindexed), columns are the scores and metadata.
-			d_CV_pred (dict): Contains:
-				key = y with value = pd.DataFrame of the y (neural values) that went into the CV
-				(rows are items, columns are neuroids).
-				key = y_pred with value = pd.DataFrame of the y_pred (predicted neural values) obtained from the CV
-
+			clf = Ridge(alpha=1.0)  # 假设 self.mapping_class 是 ('Ridge', {'alpha': 1.0})
 		"""
 
 		# Classifier
@@ -1038,6 +1133,7 @@ class Mapping:
 
 		# Classifier
 		clf = self.mapping_class[0](**self.mapping_class[1])
+		### 等价于clf = Ridge(alpha=1.0)  # 假设 self.mapping_class 是 ('Ridge', {'alpha': 1.0})
 
 		# Regressors (X) and targets (y)
 		# If ann_layer is a string (i.e., an ROI), then we need to make sure we do not end up with a Series object:
@@ -1066,7 +1162,7 @@ class Mapping:
 		assert (neuroid_order == y.columns.values).all()
 		y_pred_full = pd.DataFrame(y_pred_full, columns=neuroid_order,
 								   index=X.index)  # Package into df for easier handling
-
+		#shape=[1000(num_sentences in stimiset),6(six_rois)]
 		# Package df full scores
 		full_score_and_p = self.metric._metric_over_neuroids(A=y,
 															 B=y_pred_full)
@@ -1354,6 +1450,7 @@ class ArgumentLogger:
 				 weight_root: typing.Union[str, None] = None,
 				 log_root: typing.Union[str, None] = None,
 				 actv_root: typing.Union[str, None] = None,
+				 analysis_root : typing.Union[str, None] = None,
 				 add_args: dict = None,
 				 ):
 
@@ -1365,6 +1462,7 @@ class ArgumentLogger:
 		self.RESULTDIR = join(result_root, self.script_name, self.result_identifier)
 		self.WEIGHTDIR = join(weight_root, self.script_name, self.result_identifier)
 		self.LOGDIR = join(log_root, self.script_name, self.result_identifier)
+		self.ANALYSISDIR = join(analysis_root, self.script_name, self.result_identifier)
 		if actv_root is not None:
 			self.ACTVDIR = join(actv_root, self.args["source_model"], self.args["sent_embed"])
 		else:
@@ -1374,7 +1472,8 @@ class ArgumentLogger:
 		self.d_DIRS = {'RESULTDIR': self.RESULTDIR,
 					   'WEIGHTDIR': self.WEIGHTDIR,
 					   'LOGDIR': self.LOGDIR,
-					   'ACTVDIR': self.ACTVDIR}
+					   'ACTVDIR': self.ACTVDIR,
+					   'ANALYSISDIR': self.ANALYSISDIR}
 
 		# Add additional arguments if supplied
 		self.add_key_val(add_args)
@@ -1664,9 +1763,11 @@ class ArgumentLogger:
 		"""Dump data. Use pickle protocol 4."""
 		if type(data) == pd.DataFrame:
 			data.to_pickle(path, protocol=4)
-		elif type(data) == dict:
+		elif type(data) == dict or type(data) == float or type(data) == list:
+			
 			with open(path, 'wb') as f:
 				pickle.dump(data, f, protocol=4)
+		
 		else:
 			raise ValueError(f'Invalid data type {type(data)}, cannot save!')
 
@@ -1698,3 +1799,205 @@ class ArgumentLogger:
 
 		self.dump_data(data=data,
 					   path=folder_path_save_str)
+
+class CustomizedMetrics(Metric):
+	def __init__(self, metric = 'pearsonr', rsm_metric = 'pearsonr'):
+		super().__init__(metric, rsm_metric)
+
+	def _metric_over_neuroids(self, 
+						   	A: typing.Union[pd.DataFrame, np.ndarray] = None,
+							B: typing.Union[pd.DataFrame, np.ndarray] = None):
+		"""Evalutes the chosen metric (similarity) per neuroid, i.e. per column in the supplied matrix.
+		
+		Expected behavior is that A is a dataframe with neuroids as columns and data points as rows.
+		Expected behavior is that B is a numpy array with neuroids as columns and data points as rows.
+
+		Return the p and r values for each neuroid in a tuple.
+		"""
+
+		num_neuroids = self._check_neuroids(A, B)
+
+		metric_over_neuroids = []
+		for neuroid in range(num_neuroids):
+
+			# Make sure we index correctly depending on whether it is a pandas dataframe or a numpy array
+			A_neuroid = self._index_into_df_or_ndarray(A, neuroid)
+			B_neuroid = self._index_into_df_or_ndarray(B, neuroid)
+
+			if self.metric_name == 'pearsonr':
+				metric_over_neuroids.append(pearsonr(A_neuroid, B_neuroid))
+			elif self.metric_name == 'spearmanr':
+				metric_over_neuroids.append(spearmanr(A_neuroid, B_neuroid))
+			elif self.metric_name == 'kendalltau':
+				metric_over_neuroids.append(kendalltau(A_neuroid, B_neuroid))
+			# elif self.metric_name == 'entropy':
+
+			else:
+				raise ValueError(
+					f'Metric {self.metric_name} not implemented. Please choose from: pearsonr, spearmanr, kendalltau')
+
+		return metric_over_neuroids
+
+class Analysis(Mapping):
+	def __init__(self,
+				 ANNEncoder: ANNEncoder = None,
+				 ann_layer: typing.Union[int, str] = 11,  # Allow to pass a string if we encode a brain as ANN
+				 BrainEncoder: BrainEncoder = None,
+				 mapping_class: typing.Union[str, typing.Any] = None,
+				 metric: Metric = None,
+				 Preprocessor: Preprocessor = None,
+				 preprocess_X: bool = False,
+				 preprocess_y: bool = False,
+				 ) -> None:
+		super().__init__(ANNEncoder, ann_layer, BrainEncoder, mapping_class, metric, Preprocessor, preprocess_X, preprocess_y)
+	def entropy(self, 
+			 	stim_id : int = 0,
+				alpha : int = 1,
+				dataset_level : bool = False ) -> float:
+		'''
+			Calculate the Matrix-Based Entropy given the Activation
+			Args:
+				alpha: the level of entropy
+		'''
+
+		assert alpha > 0, "Alpha must be natural number"
+
+		if not dataset_level:
+			if type(self.ann_layer) == str:
+				raise NotImplementedError("str layer is not implemented yet")
+				activation_single_stim = self.ann_encoder.raw_actv[stim_id][[self.ann_layer]]
+			else:
+				activation_single_stim = self.ann_encoder.raw_actv[stim_id][self.ann_layer]
+				#tensor with shape [number_tokens,embed_dim]
+			
+			
+
+			K = activation_single_stim @ activation_single_stim.T
+			K = K.detach().cpu().numpy()
+			eig_vals = np.linalg.eigvalsh(K)  # 使用高效的特征值计算
+			eig_vals = np.maximum(eig_vals, 0.0)  # 确保特征值非负
+			trace_K = np.sum(eig_vals)
+			if trace_K < 1e-12:  # 处理全零矩阵的情况
+				return 0.0
+
+			if alpha == 1:
+				p = eig_vals / trace_K
+				mask = p > 1e-12  # 避免 log(0)
+				return -np.sum(p[mask] * np.log(p[mask]))
+			else:
+				# 矩阵基熵通用公式
+				sum_p_alpha = np.sum((eig_vals / trace_K) ** alpha)
+				return np.log(sum_p_alpha) / (1 - alpha)
+		else :
+			if type(self.ann_layer) == str:
+				raise NotImplementedError("str layer is not implemented yet")
+				activation_single_stim = self.ann_encoder.raw_actv[stim_id][[self.ann_layer]]
+			else:
+				activation_multi_stim = [sample[self.ann_layer] for sample in self.ann_encoder.raw_actv]
+				#list of length (num_samples). Its item is tensors shaped [number_tokens,embed_dim]
+			Z = torch.stack([actv.mean(dim = 0,keepdim = False) for actv in activation_multi_stim])
+		
+			# Z = activation_multi_stim.mean(dim = 1, keep_dim = False)
+			K = Z @ Z.T
+			eig_vals = np.linalg.eigvalsh(K)  # 使用高效的特征值计算
+			eig_vals = np.maximum(eig_vals, 0.0)  # 确保特征值非负
+			trace_K = np.sum(eig_vals)
+			if trace_K < 1e-12:  # 处理全零矩阵的情况
+				return 0.0
+
+			if alpha == 1:
+				p = eig_vals / trace_K
+				mask = p > 1e-12  # 避免 log(0)
+				return -np.sum(p[mask] * np.log(p[mask]))
+			else:
+				# 矩阵基熵通用公式
+				sum_p_alpha = np.sum((eig_vals / trace_K) ** alpha)
+				return np.log(sum_p_alpha) / (1 - alpha)
+			
+	def perplexity(self) -> torch.tensor:
+		return self.ann_encoder.perplexity
+	
+	def _single_prompt_curvature(self,sample_index = 0):
+		if type(self.ann_layer) == str:
+				raise NotImplementedError("str layer is not implemented yet")
+				activation_single_stim = self.ann_encoder.raw_actv[stim_id][[self.ann_layer]]
+		else:
+			activation_single_stim = self.ann_encoder.raw_actv[sample_index][self.ann_layer]
+		# activation_single_stim :  torch.tensor with shape [num_tokens,embed_dim]
+		num_tokens = activation_single_stim.shape[0]
+
+		# 边界条件处理：至少需要3个token才能计算曲率
+		if num_tokens < 3:
+			return 0.0  # 或抛出警告
+	
+		# 1. 计算差分向量v_k = z_{k+1} - z_k
+		diffs = torch.diff(activation_single_stim, dim=0)  # [num_tokens-1, embed_dim]
+	
+		# 2. 计算相邻差分向量的余弦相似度
+		cos_sims = []
+		for k in range(diffs.shape[0]-1):
+			v_k = diffs[k]
+			v_k1 = diffs[k+1]
+		
+			# 处理零向量情况（连续相同token）
+			if torch.norm(v_k) < 1e-6 or torch.norm(v_k1) < 1e-6:
+				cos_sim = 0.0
+			else:
+				cos_sim = torch.dot(v_k, v_k1) / (torch.norm(v_k) * torch.norm(v_k1))
+		
+			# 数值稳定性处理
+			cos_sim = torch.clamp(cos_sim, -1.0, 1.0)
+			cos_sims.append(cos_sim)
+	
+		# 3. 计算平均角度（弧度）
+		angles = torch.acos(torch.tensor(cos_sims))
+		avg_curvature = torch.mean(angles).item()
+	
+		return avg_curvature
+	
+	def curvature(self,dataset_level = False):
+		if not dataset_level:
+			return self._single_prompt_curvature()
+		
+		else :
+			total_curvature = 0.0
+			valid_samples = 0
+			for i in range(0,self.ann_encoder.raw_actv.__len__()):
+				c = self._single_prompt_curvature(i)
+				if c is not None:
+					total_curvature += c
+					valid_samples += 1
+			return total_curvature / valid_samples if valid_samples >0 else 0.0
+			raise NotImplementedError("Not Implimented")
+	
+	def get_attention_scores(self, layer : int, head : int, stim_id : int = 0):
+		'''
+		### Description:
+		    Given a single prompt, return the attention score map of tokens in the prompt from the given layer.
+		Args:
+			layer (int): which layer to use
+			head (int): which head to use
+			stim_id (int)(optional): which stim sentence (index) to use
+		### Returns: 
+			stim_sentence(list) with elements of tokens
+			torch.tensor of shape [n_tokens,n_tokens],which contains the self-attention score
+		'''
+		all_attention = self.ann_encoder.atten_scores
+		if stim_id >= all_attention.__len__() or stim_id < 0:
+			raise ValueError(f"Stim id is out of range,it should be in [0,{all_attention.__len__()}]")
+		if layer >= all_attention[stim_id].__len__() or layer < 0:
+			raise ValueError(f"Layer index is out of range, should be in [0,{all_attention[stim_id].__len__()}]"
+					+f".Current is {layer}.")
+		if head >= all_attention[stim_id][layer].shape[1]:
+			raise ValueError(f"Head index is out of range, should be in {[0,all_attention[stim_id][layer].shape[1]]}")
+
+		return all_attention[stim_id][layer][0,head,:,:]#[b,h,l,l]
+
+		raise NotImplementedError("Not Implimented")
+
+
+
+
+
+
+		
