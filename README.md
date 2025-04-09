@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 ## Driving and suppressing the human language network using large language models
 
 This repository contains code and data accompanying: 
@@ -80,3 +81,6 @@ If you use this repository or data, please cite:
   issn = {2397-3374}
 }
 ```
+=======
+# fMRI-fitting
+>>>>>>> 26868ed08cdac3dace570b321fa7eeb903a077a8

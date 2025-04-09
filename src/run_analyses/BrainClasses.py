@@ -41,6 +41,22 @@ class ANNEncoder:
 				# self.config = AutoConfig.from_pretrained(model_dir) 
 				self.tokenizer = AutoTokenizer.from_pretrained('gpt2')
 				self.model = AutoModelForCausalLM.from_pretrained(model_dir)
+			
+		if source_model.startswith('pythia'):
+			from transformers import GPTNeoXForCausalLM, AutoTokenizer
+			self.model = GPTNeoXForCausalLM.from_pretrained(
+				"EleutherAI/pythia-410m",
+				revision="step143000",  # 这个分支对应最终训练完成的模型
+				cache_dir="./pythia-410m/step143000",
+			)
+
+			self.tokenizer = AutoTokenizer.from_pretrained(
+				"EleutherAI/pythia-410m",
+				revision="step143000",
+				cache_dir="./pythia-410m/step143000",
+			)
+			self.config = self.model.config
+
    
 		if source_model.startswith('retnet'):
 			from RetNetModel import RetNet
@@ -1853,7 +1869,8 @@ class Analysis(Mapping):
 	def entropy(self, 
 			 	stim_id : int = 0,
 				alpha : int = 1,
-				dataset_level : bool = False ) -> float:
+				dataset_level : bool = False,
+				_avg : bool = True ) -> float:
 		'''
 			Calculate the Matrix-Based Entropy given the Activation
 			Args:
@@ -1863,59 +1880,82 @@ class Analysis(Mapping):
 		assert alpha > 0, "Alpha must be natural number"
 
 		if not dataset_level:
-			if type(self.ann_layer) == str:
-				raise NotImplementedError("str layer is not implemented yet")
-				activation_single_stim = self.ann_encoder.raw_actv[stim_id][[self.ann_layer]]
-			else:
-				activation_single_stim = self.ann_encoder.raw_actv[stim_id][self.ann_layer]
-				#tensor with shape [number_tokens,embed_dim]
-			
-			
-
-			K = activation_single_stim @ activation_single_stim.T
-			K = K.detach().cpu().numpy()
-			eig_vals = np.linalg.eigvalsh(K)  # 使用高效的特征值计算
-			eig_vals = np.maximum(eig_vals, 0.0)  # 确保特征值非负
-			trace_K = np.sum(eig_vals)
-			if trace_K < 1e-12:  # 处理全零矩阵的情况
-				return 0.0
-
-			if alpha == 1:
-				p = eig_vals / trace_K
-				mask = p > 1e-12  # 避免 log(0)
-				return -np.sum(p[mask] * np.log(p[mask]))
-			else:
-				# 矩阵基熵通用公式
-				sum_p_alpha = np.sum((eig_vals / trace_K) ** alpha)
-				return np.log(sum_p_alpha) / (1 - alpha)
-		else :
-			if type(self.ann_layer) == str:
-				raise NotImplementedError("str layer is not implemented yet")
-				activation_single_stim = self.ann_encoder.raw_actv[stim_id][[self.ann_layer]]
-			else:
-				activation_multi_stim = [sample[self.ann_layer] for sample in self.ann_encoder.raw_actv]
-				#list of length (num_samples). Its item is tensors shaped [number_tokens,embed_dim]
-			Z = torch.stack([actv.mean(dim = 0,keepdim = False) for actv in activation_multi_stim])
+			return self._single_prompt_entropy(stim_id = stim_id, alpha = alpha)
 		
-			# Z = activation_multi_stim.mean(dim = 1, keep_dim = False)
-			K = Z @ Z.T
-			eig_vals = np.linalg.eigvalsh(K)  # 使用高效的特征值计算
-			eig_vals = np.maximum(eig_vals, 0.0)  # 确保特征值非负
-			trace_K = np.sum(eig_vals)
-			if trace_K < 1e-12:  # 处理全零矩阵的情况
-				return 0.0
+		else :
+			if not _avg :
 
-			if alpha == 1:
-				p = eig_vals / trace_K
-				mask = p > 1e-12  # 避免 log(0)
-				return -np.sum(p[mask] * np.log(p[mask]))
-			else:
-				# 矩阵基熵通用公式
-				sum_p_alpha = np.sum((eig_vals / trace_K) ** alpha)
-				return np.log(sum_p_alpha) / (1 - alpha)
+				if type(self.ann_layer) == str:
+					raise NotImplementedError("str layer is not implemented yet")
+					activation_single_stim = self.ann_encoder.raw_actv[stim_id][[self.ann_layer]]
+				else:
+					activation_multi_stim = [sample[self.ann_layer] for sample in self.ann_encoder.raw_actv]
+					#list of length (num_samples). Its item is tensors shaped [number_tokens,embed_dim]
+				Z = torch.stack([actv.mean(dim = 0,keepdim = False) for actv in activation_multi_stim])
+			
+				# Z = activation_multi_stim.mean(dim = 1, keep_dim = False)
+				K = Z @ Z.T
+				eig_vals = np.linalg.eigvalsh(K)  # 使用高效的特征值计算
+				eig_vals = np.maximum(eig_vals, 0.0)  # 确保特征值非负
+				trace_K = np.sum(eig_vals)
+				if trace_K < 1e-12:  # 处理全零矩阵的情况
+					return 0.0
+
+				if alpha == 1:
+					p = eig_vals / trace_K
+					mask = p > 1e-12  # 避免 log(0)
+					return -np.sum(p[mask] * np.log(p[mask]))
+				else:
+					# 矩阵基熵通用公式
+					sum_p_alpha = np.sum((eig_vals / trace_K) ** alpha)
+					return np.log(sum_p_alpha) / (1 - alpha)
+
+			else :
+				total_entropy = 0.0
+				valid_samples = 0
+				if type(self.ann_layer) == str:
+					raise NotImplementedError("str layer is not implemented yet")
+					activation_single_stim = self.ann_encoder.raw_actv[stim_id][[self.ann_layer]]
+				for i in range(0,self.ann_encoder.raw_actv.__len__()):
+					entropy = self._single_prompt_entropy(i, alpha)
+					if entropy is not None:
+						total_entropy += entropy
+						valid_samples += 1
+
+				return total_entropy / valid_samples if valid_samples > 0 else 0.0
+			
 			
 	def perplexity(self) -> torch.tensor:
 		return self.ann_encoder.perplexity
+
+	def _single_prompt_entropy(self, 
+			 	stim_id : int = 0,
+				alpha : int = 1):
+
+		if type(self.ann_layer) == str:
+				raise NotImplementedError("str layer is not implemented yet")
+				activation_single_stim = self.ann_encoder.raw_actv[stim_id][[self.ann_layer]]
+		else:
+			activation_single_stim = self.ann_encoder.raw_actv[stim_id][self.ann_layer]
+			#tensor with shape [number_tokens,embed_dim]
+		
+		K = activation_single_stim @ activation_single_stim.T
+		K = K.detach().cpu().numpy()
+		eig_vals = np.linalg.eigvalsh(K)  # 使用高效的特征值计算
+		eig_vals = np.maximum(eig_vals, 0.0)  # 确保特征值非负
+		trace_K = np.sum(eig_vals)
+		if trace_K < 1e-12:  # 处理全零矩阵的情况
+			return 0.0
+
+		if alpha == 1:
+			p = eig_vals / trace_K
+			mask = p > 1e-12  # 避免 log(0)
+			return -np.sum(p[mask] * np.log(p[mask]))
+		else:
+			# 矩阵基熵通用公式
+			sum_p_alpha = np.sum((eig_vals / trace_K) ** alpha)
+			return np.log(sum_p_alpha) / (1 - alpha)
+
 	
 	def _single_prompt_curvature(self,sample_index = 0):
 		if type(self.ann_layer) == str:
@@ -1941,7 +1981,7 @@ class Analysis(Mapping):
 		
 			# 处理零向量情况（连续相同token）
 			if torch.norm(v_k) < 1e-6 or torch.norm(v_k1) < 1e-6:
-				cos_sim = 0.0
+				cos_sim = torch.tensor (0.0)
 			else:
 				cos_sim = torch.dot(v_k, v_k1) / (torch.norm(v_k) * torch.norm(v_k1))
 		
