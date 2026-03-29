@@ -1,17 +1,20 @@
 from utils import *
 
 torch.set_default_dtype(torch.double)
-
+os.environ['HF_ENDPOINT'] = 'https://hf-mirror.com'
 
 class ANNEncoder:
 	def __init__(self, source_model: str = 'gpt2',
 					sent_embed: str = 'last-tok',
+					checkpoint: int = None,
+					tokenizer_pad_token: str = None,
+					tokenizer_max_length: int = 512,
 					# these are used to define the cache, thus make them a part of the constructor
 					actv_cache_setting: typing.Union[str, None] = 'auto',  # if auto, use cache. If None, don't use cache
 					actv_cache_path: typing.Union[str, None] = None) -> None:
 
 		self._source_model = source_model
-
+		self.checkpoint = None
 		if source_model.startswith('gpt') or source_model.startswith('bert'):
 			from transformers import AutoModelForCausalLM, AutoConfig, AutoTokenizer
 			# Pretrained model
@@ -42,23 +45,37 @@ class ANNEncoder:
 				self.tokenizer = AutoTokenizer.from_pretrained('gpt2')
 				self.model = AutoModelForCausalLM.from_pretrained(model_dir)
 			
-		if source_model.startswith('pythia'):
+		elif source_model.startswith('pythia'):
 			from transformers import GPTNeoXForCausalLM, AutoTokenizer
+			self.checkpoint = checkpoint
+			assert type(checkpoint) == int, "Checkpoint must be an integer"
+			
 			self.model = GPTNeoXForCausalLM.from_pretrained(
-				"EleutherAI/pythia-410m",
-				revision="step143000",  # 这个分支对应最终训练完成的模型
-				cache_dir="./pythia-410m/step143000",
+				f"EleutherAI/{source_model}",
+				revision=f"step{checkpoint}" if checkpoint > 0 else "step143000",  # 这个分支对应最终训练完成的模型
+				cache_dir=f"/mnt/data/lyx/model_weights/{source_model}",
+				# force_download=True,
+				resume_download=True,
 			)
-
+			
+			# self.tokenizer = AutoTokenizer.from_pretrained(
+			# 	f"EleutherAI/{source_model}",
+			# 	revision=f"step{checkpoint}" if checkpoint > 0 else "step143000",
+			# 	cache_dir=f"/mnt/data/lyx/model_weights/{source_model}",
+			# )
+			
+			# from transformers import GPT2Tokenizer
 			self.tokenizer = AutoTokenizer.from_pretrained(
-				"EleutherAI/pythia-410m",
-				revision="step143000",
-				cache_dir="./pythia-410m/step143000",
+				f"EleutherAI/{source_model}",
+				# revision=f"step{checkpoint}" if checkpoint > 0 else "step143000",
+				cache_dir=f"/mnt/data/lyx/model_weights/{source_model}",
+				use_fast=True,
+				trust_remote_code = True,
 			)
-			self.config = self.model.config
 
+			self.config = self.model.config
    
-		if source_model.startswith('retnet'):
+		elif source_model.startswith('retnet'):
 			from RetNetModel import RetNet
 			if source_model in ['retnet-v3','retnet-v4','retnet-original']:
 				ret_model = RetNet(source_model)
@@ -69,20 +86,46 @@ class ANNEncoder:
 				from transformers import AutoModelForCausalLM, AutoTokenizer
 				self.model = AutoModelForCausalLM.from_pretrained("NucleusAI/RetNet-410m-XATL", torch_dtype="auto", trust_remote_code=True)
 				self.tokenizer = AutoTokenizer.from_pretrained("NucleusAI/RetNet-410m-XATL", trust_remote_code=True)
+
+				self.model.model.retnet_rel_pos.decay = torch.zeros_like(self.model.model.retnet_rel_pos.decay,dtype=torch.float32)
+
 				self.config = self.model.config
 				
 			elif source_model == 'retnet-gpt2':
 				from RetNetModel import GPT2Model
 				checkpoint_path = "/home/gpt/retbrain/results/bookcorpus/lyx_run/Retnet-origin/checkpoint-60000/pytorch_model.bin"
-				# 方法一：直接加载（需要参数名称完全匹配）
-				ret_model = GPT2Model.from_pretrained(checkpoint_path) ### FIX ME (BIASED/UNBIASED)
+				ret_model = GPT2Model.from_pretrained(checkpoint_path) ### FIXME： (BIASED/UNBIASED)
 				self.config = ret_model.get_config()
 				self.tokenizer = ret_model.get_tokenizer()
 				self.model = ret_model.get_model()
-			
-			else : raise ValueError("Invalid model name")
-			print ( f"Using Model:{source_model}!")
-			
+		
+		elif source_model.startswith('t5'):
+			from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+			self.tokenizer = AutoTokenizer.from_pretrained(
+				"google-t5/t5-base"
+				)
+			self.model = AutoModelForSeq2SeqLM.from_pretrained(
+				"google-t5/t5-base",
+				torch_dtype=torch.float16,
+				device_map="auto"
+				)
+			self.config = self.model.config
+
+
+		else : raise ValueError("Invalid model name")
+		
+		print ( f"Using Model:{source_model},checkpoint{checkpoint}!")
+		
+		self.tokenizer.pad_token = tokenizer_pad_token
+		self.tokenizer.model_max_length = tokenizer_max_length
+		# Set the pad token to the eos token if it is not set
+		if self.tokenizer.pad_token is None:
+			print("Tokenizer does not have a pad_token. Setting pad_token to eos_token.")
+			self.tokenizer.pad_token = self.tokenizer.eos_token
+
+		if self.tokenizer.model_max_length is None:
+			print("Tokenizer does not have a model_max_length. Setting model_max_length to 512.")
+			self.tokenizer.model_max_length = 512
 
 		self.sent_embed = sent_embed
 
@@ -157,6 +200,7 @@ class ANNEncoder:
 		return df
 
 	def _create_actv_cache_path(self, ):
+		self.actv_cache_path = self.actv_cache_path + f"/{self._source_model}_ckpt{self.checkpoint}_sentembed-{self.sent_embed}"
 		os.makedirs(self.actv_cache_path, exist_ok=True)
 
 	def _case(self, sample: str = None,
@@ -354,6 +398,7 @@ class ANNEncoder:
 		
 		if self.actv_cache_setting == 'auto':
 			self._create_actv_cache_path()
+			
 			stim_fname = f'{self.actv_cache_path}/{stim_fname}'
 			actv_fname = f'{self.actv_cache_path}/{actv_fname}'
 			raw_actv_fname = f'{self.actv_cache_path}/{raw_actv_fname}'
@@ -365,13 +410,13 @@ class ANNEncoder:
 				actv = pd.read_pickle(actv_fname)
 				with open(raw_actv_fname, 'rb') as f:
 					layerwise_actv_across_groups = pickle.load(f)
-				with open(atten_score_fname, 'rb') as f:
-					atten_scores = pickle.load(f)
+				# with open(atten_score_fname, 'rb') as f:
+				# 	atten_scores = pickle.load(f)
 				assert (self.stimset.index == stim.index).all()
 				assert (actv.index == stim.index).all()
 				self.encoded_ann = actv
 				self.raw_actv = layerwise_actv_across_groups
-				self.atten_scores = atten_scores 
+				# self.atten_scores = atten_scores 
 				# list of length (num_stims), with element of tuple(num_layers),the element in tuple is [batch,num_heads,num_token,num_token]
 				return self.encoded_ann
 		
@@ -563,9 +608,567 @@ class ANNEncoder:
 		self.raw_actv = layerwise_actv_across_groups
 		self.atten_scores = atten_scores_across_groups
 		 
-			# raw_actv : list [num_stimuli,num_layers] is a tensor of [num_tokens,embed_dim]
+		# raw_actv : list [num_stimuli,num_layers] is a tensor of [num_tokens,embed_dim]
 
 		return self.encoded_ann
+
+	def encode_headwise(self,
+			   stimset: pd.DataFrame = None,
+			   stim_col: str = 'sentence',
+			   case: typing.Union[str, None] = None,
+			   context_dim: str = None,
+			   bidirectional: bool = False,
+			   include_special_tokens: bool = True,
+			   cache_new_actv: bool = True,
+			   verbose: bool = False,
+			   head_idx : int = 2,
+			   **kwargs):
+		'''
+		Input a pandas dataframe with stimuli, encode and return a list of pandas dataframe with head-wise activations.
+
+		Args:
+			stimset (pd.DataFrame): a pandas dataframe with stimuli. If caching is enabled, the index has to adhere to 'stimid.0'
+			stim_col (str): the column in the dataframe with the stimuli
+			case (str): the case to use for the stimuli
+			context_dim (str): the dimension to use for the context groupings of sampleids (stimuli) that should be used
+												as context when generating encoder representations.
+												If None, then no context is used.
+			bidirectional (bool): if True, allows using "future" context to generate the representation for a current token
+											otherwise, only uses what occurs in the "past". some might say, setting this to False
+											gives you a more biologically plausibly analysis downstream.
+			include_special_tokens (bool): if True, includes the special tokens in the representation (e.g. [CLS] and [SEP]).
+							Note that the sequence is always tokenized using using add_special_tokens=True, so the special tokens
+							are sliced out in the embeddings if this is set to False. E.g. if the sequence is tokenized as
+							[CLS] this is a sentence [SEP], then the representation returned with include_special_tokens=False
+							will be the representation of "this is a sentence", while if include_special_tokens=True, the
+							representation will be the representation of [CLS] this is a sentence [SEP].
+
+			cache_new_actv (bool): if True, caches the activations to self.actv_cache_path (a file with stimuli (suffix _stim)
+
+		Returns:
+			Sets self.encoded_head_ann to list  of pandas dataframe with activations, which has elements of activations of each attetion/retention head
+			Sets self.encoded_stimset to a pandas dataframe with stimuli.
+		'''
+		stimsetid_all = ['.'.join(stimset.index[x].split('.')[:-1]) for x in
+						 range(len(stimset))]  # include all information separated by '.' besides the very last index
+		if not (len(np.unique(stimsetid_all)) == 1):  # Check whether all sentences come from the same corpus
+			print(f'All sentences do not appear to be from the same corpus!')
+		stimsetid = stimsetid_all[0]
+		if kwargs.get('stimsetid_suffix'):
+			stimsetid_suffix = kwargs.get('stimsetid_suffix')
+			# Add "_" to the end of the stimsetid if it doesn't already have one
+			if stimsetid_suffix[0] != '_':
+				stimsetid_suffix = '_' + stimsetid_suffix
+			stimsetid = f'{stimsetid}{stimsetid_suffix}'
+
+		self.stimset = stimset
+		self.stimsetid = stimsetid
+		self.stim_col = stim_col
+
+		stim_fname = f'{self.stimsetid}_stim.pkl'
+		actv_fname = f'{self.stimsetid}_actv.pkl'
+		
+		raw_actv_fname = f'{self.stimsetid}_raw_actv.pkl'
+		atten_score_fname = f'{self.stimsetid}_atten_scores.pkl'
+		
+		### Check if we have already computed activations for this corpus (stimsetid) ###
+		
+		# if self.actv_cache_setting == 'auto':
+		# 	self._create_actv_cache_path()
+		# 	stim_fname = f'{self.actv_cache_path}/{stim_fname}'
+		# 	actv_fname = f'{self.actv_cache_path}/{actv_fname}'
+		# 	raw_actv_fname = f'{self.actv_cache_path}/{raw_actv_fname}'
+		# 	atten_score_fname = f'{self.actv_cache_path}/{atten_score_fname}'
+		# 	if os.path.exists(f'{actv_fname}') and os.path.exists(f'{raw_actv_fname}') and os.path.exists(f'{atten_score_fname}'):
+		# 		print(f'Loading cached ANN encoder activations for {self.stimsetid} from {self.actv_cache_path}\n')
+		# 		import pickle
+		# 		stim = pd.read_pickle(stim_fname) ###从pkl中读数据
+		# 		actv = pd.read_pickle(actv_fname)
+		# 		with open(raw_actv_fname, 'rb') as f:
+		# 			layerwise_actv_across_groups = pickle.load(f)
+		# 		with open(atten_score_fname, 'rb') as f:
+		# 			atten_scores = pickle.load(f)
+		# 		assert (self.stimset.index == stim.index).all()
+		# 		assert (actv.index == stim.index).all()
+		# 		self.encoded_ann = actv
+		# 		self.raw_actv = layerwise_actv_across_groups
+		# 		self.atten_scores = atten_scores 
+		# 		# list of length (num_stims), with element of tuple(num_layers),the element in tuple is [batch,num_heads,num_token,num_token]
+		# 		return self.encoded_ann
+		
+		self.model.eval()
+		stimuli = self.stimset[self.stim_col].values
+		total_loss = 0.0
+		total_tokens = 0
+		# Initialize the context group coordinate (obtain embeddings with context)
+		context_groups = self.get_context_groups(stimset=stimset, context_dim=context_dim)
+		
+		###############################################################################
+		# ALL SAMPLES LOOP
+		###############################################################################
+		states_sentences_across_groups = []
+		layerwise_actv_across_groups = []
+		atten_scores_across_groups = []
+		stim_index_counter = 0
+		_, unique_ixs = np.unique(context_groups, return_index=True)
+		for group in tqdm(context_groups[np.sort(unique_ixs)],desc='Getting Activations for sentences:'):  # Make sure context group order is preserved
+			mask_context = context_groups == group
+			stim_in_context = stimuli[mask_context]  # Mask based on the context group
+			
+			states_sentences_across_stim = []  # Store states for each sample in this context group
+			
+			###############################################################################
+			# CONTEXT LOOP
+			###############################################################################
+			for i, stimulus in enumerate(stim_in_context):
+				stimulus = self._case(sample=stimulus, case=case)
+
+				if len(stim_in_context) > 1:
+					print(f'encoding stimulus {i} of {len(stim_in_context)}')
+
+				# mask based on the uni/bi-directional nature of models :)
+				if not bidirectional:
+					stim_directional = stim_in_context[: i + 1]
+				else:
+					stim_directional = stim_in_context
+
+				# join the stimuli together within a context group using just a single space
+				stim_directional = " ".join(stim_directional)
+
+				stim_directional = self._case(sample=stim_directional, case=case)
+
+				tokenized_directional_context = self.tokenizer(stim_directional,
+															   padding=False,
+															   return_tensors='pt',
+															   add_special_tokens=True)
+
+				# Get the hidden states
+				if self._source_model in ['retnet-v3','retnet-v4','retnet-original']:
+					result_model = self.model(tokenized_directional_context.input_ids,
+										  labels=None,
+										  output_hidden_states=True,
+										  return_dict=True)
+					# hidden_states = result_model['activation']
+					hidden_states = tuple(tensor for layer, tensor in enumerate(result_model['activation']))
+				else :
+					atten_outputs = []
+					self.hooks = []
+					# Register a hook to get the retention outputs
+					def hook_fn(module, input, output):
+						nonlocal atten_outputs
+						hook_results = output[0]
+						atten_outputs.append(hook_results)
+
+					def hook_fn_in(module,input,output):
+						nonlocal atten_outputs
+						hook_results = input[0].clone()
+						atten_outputs.append(hook_results)
+
+					if self._source_model.startswith('retnet'):
+
+						for layer in self.model.model.layers:
+							hook = layer.retention.out_proj.register_forward_hook(hook_fn_in)
+							self.hooks.append(hook)
+
+					elif self._source_model.startswith('pythia'):
+						for layer in self.model.gpt_neox.layers:
+							hook = layer.attention.dense.register_forward_hook(hook_fn_in)
+							self.hooks.append(hook)
+					
+					elif self._source_model.startswith('gpt2'):
+						for layer in self.model.transformer.h:
+							hook = layer.attn.c_proj.register_forward_hook(hook_fn_in)
+							self.hooks.append(hook)
+
+					result_model = self.model(tokenized_directional_context.input_ids,
+							   				labels = tokenized_directional_context.input_ids,
+											output_hidden_states=True,
+											output_attentions = True,
+											return_dict=True)
+					print(atten_outputs)
+					self.atten_outputs = torch.stack(atten_outputs)
+					# atten_outputs : list of len(num_decoder_layers), 
+					# each element is a tensor shaped [bs,n_token,decoder_embed_dim], which can later be sliced to get specific head activation 
+					all_attentions = result_model.attentions # Tuple of shape (num_layers, batch, num_heads, seq_len, seq_len)
+					hidden_states = result_model[
+					'hidden_states'] 
+					logits = result_model['logits']
+					loss = result_model['loss']
+					
+					total_loss += loss.item() * tokenized_directional_context.input_ids.size(1)
+					total_tokens += tokenized_directional_context.input_ids.size(1)
+
+				 # hidden_states : (tuple)dict with key=layer, value=3D tensor of dims: [batch, tokens, emb size]
+				layerwise_activations = defaultdict(list)
+
+				# Find which indices match the current stimulus in the given context group
+				start_of_interest = stim_directional.find(stimulus)
+				char_span_of_interest = slice(
+					start_of_interest, start_of_interest + len(stimulus)
+				)
+				token_span_of_interest = pick_matching_token_ixs(
+					tokenized_directional_context, char_span_of_interest
+				)
+
+				if verbose:
+					print(f'Interested in the following stimulus:\n{stim_directional[char_span_of_interest]}\n'
+						  f'Recovered:\n{tokenized_directional_context.tokens()[token_span_of_interest]}')  # See which tokens are used (with the special tokens)
+
+				all_special_ids = set(self.tokenizer.all_special_ids)
+
+				# Look for special tokens in the beginning and end of the sequence
+				insert_first_upto = 0
+				insert_last_from = tokenized_directional_context.input_ids.shape[-1]
+				# loop through input ids
+				for i, tid in enumerate(tokenized_directional_context.input_ids[0, :]):
+					if tid.item() in all_special_ids:
+						insert_first_upto = i + 1
+					else:
+						break
+				for i in range(1, tokenized_directional_context.input_ids.shape[-1] + 1):
+					tid = tokenized_directional_context.input_ids[0, -i]
+					if tid.item() in all_special_ids:
+						insert_last_from -= 1
+					else:
+						break
+
+				for idx_layer, layer in enumerate(hidden_states):  # Iterate over layers
+					# b (1), n (tokens), h (768, ...)
+					# collapse batch dim to obtain shape (n_tokens, emb_dim)
+					this_extracted = layer[
+									 :,
+									 token_span_of_interest,
+									 :,
+									 ].squeeze(0)
+
+					if include_special_tokens:  # This will concatenate the obtained embeddings (obtained once, together with the stimulus)
+						# with the embeddings of the special tokens (i.e., "layer" and "this_extracted" will be the same if include_special_tokens=True)
+						# get the embeddings for the first special tokens
+						this_extracted = torch.cat(
+							[
+								layer[:, :insert_first_upto, :].squeeze(0),
+								this_extracted,
+							],
+							axis=0,
+						)
+						# get the embeddings for the last special tokens
+						this_extracted = torch.cat(
+							[
+								this_extracted,
+								layer[:, insert_last_from:, :].squeeze(0),
+							],
+							axis=0,
+						)
+
+					layerwise_activations[idx_layer] = this_extracted.detach()
+
+				# aggregate within a stimulus
+				states_sentences_agg = self._aggregate_layers(layerwise_activations,
+															  sent_embed=self.sent_embed)
+				# dict with key=layer, value=array of # size [emb dim]
+
+				# Convert to flattened pandas df
+				current_stimid = stimset.index[stim_index_counter]
+				assert (self._case(sample=stimset.loc[current_stimid][stim_col], case=case) == stimulus)
+
+				df_states_sentences_agg = self._flatten_activations(states_sentences_agg,
+																	index=current_stimid)
+
+				# append the dfs to states_sentences_across_stim (which is ALL stim within a context group)
+				states_sentences_across_stim.append(df_states_sentences_agg)
+				# now we have all the hidden states for the current context group across all stimuli
+
+				stim_index_counter += 1
+
+			###############################################################################
+			# END CONTEXT LOOP
+			###############################################################################
+			layerwise_actv_across_groups.append(layerwise_activations)
+			states_sentences_across_groups.append(pd.concat(states_sentences_across_stim, axis=0))
+			atten_scores_across_groups.append(all_attentions) 
+
+		###############################################################################
+		# END ALL SAMPLES LOOP
+		###############################################################################
+		avg_loss = total_loss / total_tokens
+		self.avg_loss = avg_loss
+		self.perplexity = torch.exp(torch.tensor(avg_loss))
+		
+		actv = pd.concat(states_sentences_across_groups, axis=0)
+
+	def encode_prob_dataset_v1(self,
+						 run_name: str = None,
+						 dataset : list = None,
+						 actv_cache_setting: str = 'auto',
+						 ) -> pd.DataFrame:
+		"""
+		Encode the probing dataset and return a pandas dataframe with activations.
+
+		:param run_name: str, the name of the run
+		:param dataset: list of dictionaries, each has keys 'sentence_good','sentence_bad','field','linguistics_term','UID' and so on 
+		:param actv_cache_setting: if 'auto', check if the activations have already been computed and cached
+
+		:return actv: pandas dataframe with activations
+		"""
+		self.model_name = self._source_model + f'_{self.checkpoint}'
+		if self.actv_cache_setting == 'auto':
+			
+			self.actv_cache_path = os.path.join(self.actv_cache_path, self.model_name)
+			self.actv_cache_path = os.path.join(self.actv_cache_path, self.sent_embed)
+			
+			if os.path.exists(self.actv_cache_path):
+				self.actv_fname = os.path.join(self.actv_cache_path, f'{run_name}_actv.pkl')
+				if os.path.exists(self.actv_fname):
+					print(f'Loading cached probing dataset activations for {run_name} from {self.actv_cache_path}\n')
+					actv = pd.read_pickle(self.actv_fname)
+					self.actv = actv
+					return self.actv
+			
+		self.model.eval()
+		device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+		self.model.to(device)
+
+		records = []
+		if run_name.startswith('blimp'):
+			for entry in tqdm(dataset, desc='Encoding probing dataset'):
+				embeds = []
+				for sent_type in ['sentence_good', 'sentence_bad']:
+					sentence = entry[sent_type]
+					inputs = self.tokenizer(sentence, return_tensors='pt', truncation=True).to(device)
+
+					with torch.no_grad():
+						outputs = self.model(input_ids = inputs.input_ids, 
+											labels=inputs['input_ids'],
+											output_hidden_states=True,
+						)
+						hidden_states = outputs.hidden_states  # tuple: (layer0, layer1, ..., layerN)
+						logits = outputs.logits
+						loss = outputs.loss
+					
+					for l,layer in enumerate(hidden_states):
+						# b (1), n (tokens), h (768, ...)
+						# collapse batch dim to obtain shape (n_tokens, emb_dim)
+						this_extracted = layer[:,:,:].squeeze(0)
+						if self.sent_embed == 'mean-tok':
+							embedding = torch.mean(this_extracted, dim=0).cpu().numpy()
+						elif self.sent_embed == 'last-tok':
+							embedding = this_extracted[-1].cpu().numpy()
+						elif self.sent_embed == 'first-tok':
+							embedding = this_extracted[0].cpu().numpy()
+						elif self.sent_embed == 'sum-tok':
+							embedding = torch.sum(this_extracted, dim=0).cpu().numpy()
+						elif self.sent_embed == 'all-tok':
+							embedding = this_extracted.flatten().cpu().numpy()
+
+						records.append({
+						'UID': entry.get('UID', None),
+						'field': entry.get('field', None),
+						'linguistics_term': entry.get('linguistics_term', None),
+						'layer':l,
+						'embedding': embedding,  # 保留整个向量作为一个列表
+						'label': 1 if sent_type == 'sentence_good' else 0
+						})
+						if l == 1:
+							embeds.append(embedding)
+					
+				if False not in (embeds[0] == embeds[1]):
+					print(f'Warning: embeddings for {sentence} are the same!')
+			# Convert records to a DataFrame
+			actv = pd.DataFrame(records)
+			# actv['embedding'] = actv['embedding'].apply(lambda x: np.array(x))  # Convert lists to numpy arrays 
+			self.actv = actv
+			if actv_cache_setting == 'auto':
+				os.makedirs(self.actv_cache_path, exist_ok=True)
+				self.actv_fname = os.path.join(self.actv_cache_path, f'{run_name}_actv.pkl')
+				self.actv.to_pickle(self.actv_fname)
+				print(f'\nCaching newly computed activations!\nCached activations to {self.actv_cache_path}')
+			
+			return self.actv
+
+		elif run_name.startswith('GLUE'):
+			raise(NotImplementedError('This function is not implemented yet.'))
+	
+	# START ANNENCODER METHODS (to be part of your ANNEncoder class)
+	def _get_glue_keys(self, task_name):
+		task_name = task_name.lower()
+		if task_name in ['mrpc', 'stsb']:
+			return 'sentence1', 'sentence2', 'label', (task_name == 'stsb')
+		elif task_name == 'qqp':
+			return 'question1', 'question2', 'label', False
+		elif task_name in ['mnli', 'mnli_matched', 'mnli_mismatched', 'snli', 'rte', 'wnli']:
+			return 'premise', 'hypothesis', 'label', False
+		elif task_name == 'qnli':
+			return 'question', 'sentence', 'label', False
+		elif task_name in ['sst2', 'cola']:
+			return 'sentence', None, 'label', False # None for sentence2_key
+		else:
+			raise ValueError(f"Unknown or unsupported GLUE task for key retrieval: {task_name}")
+
+	def _pool_hidden_state(self, layer_hidden_state_unbatched, attention_mask_unbatched=None):
+		# layer_hidden_state_unbatched shape: (n_tokens, emb_dim)
+		# attention_mask_unbatched shape: (n_tokens)
+		if self.sent_embed == 'mean-tok':
+			# Ensure it's a tensor for torch.mean if not already
+			if isinstance(layer_hidden_state_unbatched, np.ndarray):
+				layer_hidden_state_unbatched = torch.from_numpy(layer_hidden_state_unbatched).float()
+			embedding = torch.mean(layer_hidden_state_unbatched, dim=0).cpu().numpy()
+		elif self.sent_embed == 'mean-tok-att': # Mean pooling with attention mask
+			if attention_mask_unbatched is None:
+				# Fallback if mask isn't provided but strategy expects it (e.g. for single sentence from BLiMP)
+				return self._pool_hidden_state(layer_hidden_state_unbatched, attention_mask_unbatched=None) # call mean-tok
+			if isinstance(layer_hidden_state_unbatched, np.ndarray):
+				layer_hidden_state_unbatched = torch.from_numpy(layer_hidden_state_unbatched).float().to(attention_mask_unbatched.device)
+
+			mask_expanded = attention_mask_unbatched.unsqueeze(-1).expand_as(layer_hidden_state_unbatched).float()
+			sum_embeddings = torch.sum(layer_hidden_state_unbatched * mask_expanded, 0)
+			sum_mask = torch.clamp(mask_expanded.sum(0), min=1e-9) # sum over seq_len dim
+			embedding = (sum_embeddings / sum_mask).cpu().numpy()
+		elif self.sent_embed == 'last-tok':
+			embedding = layer_hidden_state_unbatched[-1].cpu().numpy()
+		elif self.sent_embed == 'first-tok':
+			embedding = layer_hidden_state_unbatched[0].cpu().numpy()
+		elif self.sent_embed == 'sum-tok':
+			if isinstance(layer_hidden_state_unbatched, np.ndarray):
+				layer_hidden_state_unbatched = torch.from_numpy(layer_hidden_state_unbatched).float()
+			embedding = torch.sum(layer_hidden_state_unbatched, dim=0).cpu().numpy()
+		elif self.sent_embed == 'all-tok': # This will result in variable length, usually not for single vector classifiers
+			embedding = layer_hidden_state_unbatched.flatten().cpu().numpy()
+		else:
+			raise ValueError(f"Unsupported sentence embedding strategy: {self.sent_embed}")
+		return embedding
+
+	def encode_prob_dataset(self,
+							run_name: str = None, # e.g. "blimp-adjunct_island" or "glue-mrpc-train"
+							dataset = None,       # list for blimp, datasets.Dataset for glue
+							dataset_type: str = 'blimp', # 'blimp' or 'glue'
+							task_name: str = None,       # 'adjunct_island' or 'mrpc'
+							actv_cache_setting: str = 'auto',
+							) -> pd.DataFrame:
+		self.model_name_full = self._source_model + (f'_{self.checkpoint}' if self.checkpoint is not None else '')
+		
+		# Adjusted Caching Path to be more specific
+		# ACTVROOT / model_name_full / sent_embed / (blimp_task_name_actv.pkl or glue_task_name_split_actv.pkl)
+		cache_dir_for_model_embed = os.path.join(self.actv_cache_path, self.model_name_full, self.sent_embed)
+		# run_name for cache should reflect the specific dataset split if applicable (e.g. glue-mrpc-train)
+		actv_fname_full = os.path.join(cache_dir_for_model_embed, f'{run_name}_actv.pkl')
+
+		if actv_cache_setting == 'auto' and os.path.exists(actv_fname_full):
+			print(f'Loading cached probing dataset activations for {run_name} from {actv_fname_full}\n')
+			actv = pd.read_pickle(actv_fname_full)
+			self.actv = actv # Your current code sets self.actv
+			return actv
+				
+		self.model.eval()
+		device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+		self.model.to(device)
+
+		records = []
+		
+		if dataset_type == 'blimp':
+			for entry_idx, entry in enumerate(tqdm(dataset, desc=f'Encoding BLiMP {task_name}')):
+				# embeds_layer1_check = [] # For your layer 1 check
+				for sent_type_key in ['sentence_good', 'sentence_bad']:
+					sentence = entry[sent_type_key]
+					inputs = self.tokenizer(sentence, return_tensors='pt', truncation=True, 
+											padding=True, # Add padding for consistency
+											max_length=self.tokenizer.model_max_length or 512).to(device)
+
+					with torch.no_grad():
+						outputs = self.model(input_ids=inputs.input_ids,
+											attention_mask=inputs.attention_mask, # Pass attention_mask
+											output_hidden_states=True)
+						# `labels` usually for loss, not needed if only hidden states are used
+						# If your model requires labels for HS, add: labels=inputs['input_ids'] 
+					hidden_states_tuple = outputs.hidden_states # tuple: (layer0_hs, layer1_hs, ..., layerN_hs)
+					
+					for l_idx, layer_hidden_states_batch in enumerate(hidden_states_tuple):
+						# layer_hidden_states_batch shape: (batch_size=1, n_tokens, emb_dim)
+						this_extracted_tokens = layer_hidden_states_batch.squeeze(0) # (n_tokens, emb_dim)
+						
+						# For mean-tok-att, we need the attention mask for *this specific sentence*
+						current_attention_mask = inputs.attention_mask.squeeze(0) # (n_tokens)
+
+						embedding_vec = self._pool_hidden_state(this_extracted_tokens, 
+																current_attention_mask if 'att' in self.sent_embed else None)
+						
+						# if l_idx == 1: # Your check for layer 1 embeddings
+						#     embeds_layer1_check.append(embedding_vec)
+
+						records.append({
+							'UID': entry.get('UID', f"blimp_{entry_idx}"),
+							'layer': l_idx,
+							'embedding': embedding_vec,
+							'label': 1 if sent_type_key == 'sentence_good' else 0,
+							'field': entry.get('field', None), # from BLiMP
+							'linguistics_term': entry.get('linguistics_term', None) # from BLiMP
+						})
+				# if len(embeds_layer1_check) == 2 and np.array_equal(embeds_layer1_check[0], embeds_layer1_check[1]):
+				#     print(f'Warning: embeddings for BLiMP entry UID {entry.get("UID")} at layer 1 are the same for good/bad!')
+
+		elif dataset_type == 'glue':
+			sentence1_key, sentence2_key, label_key, _ = self._get_glue_keys(task_name)
+
+			for entry_idx, entry in enumerate(tqdm(dataset, desc=f'Encoding GLUE {task_name} ({run_name.split("-")[-1]})')):
+				s1_text = entry[sentence1_key]
+				
+				s1_inputs = self.tokenizer(s1_text, return_tensors='pt', truncation=True, padding=True,
+										max_length=self.tokenizer.model_max_length or 512).to(device)
+				with torch.no_grad():
+					s1_outputs = self.model(input_ids=s1_inputs.input_ids, attention_mask=s1_inputs.attention_mask, output_hidden_states=True)
+				s1_all_hidden_states = s1_outputs.hidden_states # Tuple of (batch=1, seq, hidden)
+
+				if sentence2_key: # Pair task
+					s2_text = entry[sentence2_key]
+					s2_inputs = self.tokenizer(s2_text, return_tensors='pt', truncation=True, padding=True,
+											max_length=self.tokenizer.model_max_length or 512).to(device)
+					with torch.no_grad():
+						s2_outputs = self.model(input_ids=s2_inputs.input_ids, attention_mask=s2_inputs.attention_mask, output_hidden_states=True)
+					s2_all_hidden_states = s2_outputs.hidden_states
+				else: # Single sentence task (SST-2, CoLA)
+					s2_all_hidden_states = None
+
+				label_val = entry[label_key]
+
+				for l_idx in range(len(s1_all_hidden_states)): # Iterate through layers
+					s1_layer_hs_unbatched = s1_all_hidden_states[l_idx].squeeze(0) # (seq, hidden)
+					s1_attn_mask_unbatched = s1_inputs.attention_mask.squeeze(0)   # (seq)
+					s1_embedding_vec = self._pool_hidden_state(s1_layer_hs_unbatched, 
+															s1_attn_mask_unbatched if 'att' in self.sent_embed else None)
+
+					if s2_all_hidden_states:
+						s2_layer_hs_unbatched = s2_all_hidden_states[l_idx].squeeze(0)
+						s2_attn_mask_unbatched = s2_inputs.attention_mask.squeeze(0)
+						s2_embedding_vec = self._pool_hidden_state(s2_layer_hs_unbatched,
+																s2_attn_mask_unbatched if 'att' in self.sent_embed else None)
+						
+						combined_embedding = np.concatenate([
+							s1_embedding_vec, s2_embedding_vec,
+							np.abs(s1_embedding_vec - s2_embedding_vec),
+							s1_embedding_vec * s2_embedding_vec
+						], axis=0)
+						final_embedding = combined_embedding
+					else: # Single sentence task
+						final_embedding = s1_embedding_vec
+					
+					records.append({
+						'UID': entry.get('idx', f"glue_{entry_idx}"), # GLUE often has an 'idx' field
+						'layer': l_idx,
+						'embedding': final_embedding,
+						'label': label_val
+					})
+		else:
+			raise ValueError(f"Unsupported dataset_type: {dataset_type}")
+
+		actv = pd.DataFrame(records)
+		# self.actv = actv # Set self.actv if your class structure relies on it being stored
+
+		if actv_cache_setting == 'auto':
+			os.makedirs(cache_dir_for_model_embed, exist_ok=True)
+			actv.to_pickle(actv_fname_full)
+			print(f'\nCaching newly computed activations for {run_name} to {actv_fname_full}')
+		
+		return actv
+
 
 
 class Metric:
@@ -1609,6 +2212,8 @@ class ArgumentLogger:
 							f'MAPPING-{self.args["preprocessor"]}-' \
 							f'{self.args["preprocess_X"]}-' \
 							f'{self.args["preprocess_y"]}'
+		elif self.script_name == 'fit_mapping_v2':
+			self.save_str = f'SOURCE-{self.args["source_layer"]}'
 
 		elif self.script_name == 'use_mapping':
 			# First part is the mapping_id (folder), next part is the save str that is target specific
@@ -2034,6 +2639,8 @@ class Analysis(Mapping):
 		return all_attention[stim_id][layer][0,head,:,:]#[b,h,l,l]
 
 		raise NotImplementedError("Not Implimented")
+	
+		
 
 
 
